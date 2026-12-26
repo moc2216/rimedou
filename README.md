@@ -6,7 +6,7 @@ macOS 菜单栏工具。用右 Command 或鼠标侧键调用豆包、千问或 C
 
 ## 安装与启用
 
-GitHub 上的公开安装包为 [v3.0.0](https://github.com/moc2216/rimedou/releases/tag/v3.0.0)。支持 Chatterfly 的版本可按下文从源码构建。
+GitHub 最新公开安装包为 [v3.1.0（327）](https://github.com/moc2216/rimedou/releases/tag/v3.1.0)，支持豆包、千问和 Chatterfly。
 
 1. 使用 macOS 15 或更新版本，安装所需语音来源。豆包和千问需在系统输入法列表启用。Chatterfly 使用它自身的全局语音功能。
 2. 将 `rimedou.app` 放入“应用程序”并打开。首次使用按权限窗口提示授予“辅助功能”和“输入监控”权限。
