@@ -7,11 +7,12 @@ public enum ProviderWindowIssue: Equatable, Sendable {
     case windowDisappearedBeforeStop
     case completionTimedOut
 
-    public var message: String {
+    public func message(for provider: VoiceProviderID) -> String {
+        let name = provider.displayName
         switch self {
-        case .startNotObserved: return "未能确认千问启动：请核对千问快捷键与短按设置"
-        case .windowDisappearedBeforeStop: return "千问窗口在停止指令前消失：请确认语音状态并切回 RIME"
-        case .completionTimedOut: return "千问处理超时：请先确认语音已结束，再手动切回 RIME"
+        case .startNotObserved: return "未能确认\(name)启动：请核对语音快捷键与短按设置"
+        case .windowDisappearedBeforeStop: return "\(name)窗口在停止指令前消失：请确认语音状态并切回日常输入法"
+        case .completionTimedOut: return "\(name)处理超时：请先确认语音已结束，再手动切回日常输入法"
         }
     }
 }
@@ -28,8 +29,12 @@ public protocol ProviderWindowMonitoring: AnyObject {
 
 /// Only window IDs and owning process bundle IDs are used. No titles/text/clipboard.
 @MainActor
-public final class QianwenWindowMonitor: ProviderWindowMonitoring {
-    public init() {}
+public final class ProviderWindowMonitor: ProviderWindowMonitoring {
+    private let windowIDs: () -> Set<Int>?
+
+    public init(windowIDs: @escaping () -> Set<Int>?) {
+        self.windowIDs = windowIDs
+    }
 
     private var timer: Timer?
     private var tracker = ProviderWindowLifecycleTracker()
@@ -40,19 +45,19 @@ public final class QianwenWindowMonitor: ProviderWindowMonitoring {
     private var completion: (() -> Void)?
     private var issue: ((ProviderWindowIssue) -> Void)?
 
-    public func currentWindows() -> Set<Int>? { Self.visibleWindowIDs() }
+    public func currentWindows() -> Set<Int>? { windowIDs() }
 
     public var hasObservedVoiceWindow: Bool { tracker.didObserveProviderWindow }
 
     public var canRequestStop: Bool {
-        guard hasObservedVoiceWindow, let current = Self.visibleWindowIDs() else { return false }
+        guard hasObservedVoiceWindow, let current = currentWindows() else { return false }
         return !current.intersection(tracker.tracked).isEmpty
     }
 
     @discardableResult
     public func startTracking(onIssue: @escaping (ProviderWindowIssue) -> Void) -> Bool {
         stop()
-        guard let baseline = Self.visibleWindowIDs(), baseline.isEmpty else { return false }
+        guard let baseline = currentWindows(), baseline.isEmpty else { return false }
         tracker = ProviderWindowLifecycleTracker(baseline: baseline)
         issue = onIssue
         startedAt = ProcessInfo.processInfo.systemUptime
@@ -84,7 +89,7 @@ public final class QianwenWindowMonitor: ProviderWindowMonitoring {
 
     private func poll() {
         let now = ProcessInfo.processInfo.systemUptime
-        let current = Self.visibleWindowIDs()
+        let current = currentWindows()
         let result = tracker.observe(current: current, now: now,
                                      completionTimeout: timeout, goneStabilityDelay: stability)
         if tracker.waitingStartedAt != nil {
@@ -117,15 +122,21 @@ public final class QianwenWindowMonitor: ProviderWindowMonitoring {
     }
 
     /// nil means the system query failed, never a successful empty observation.
-    public static func visibleWindowIDs() -> Set<Int>? {
+    public static func visibleWindowIDs(bundleIdentifier: String, overlayLayer: Int? = nil) -> Set<Int>? {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
         var owners: [pid_t: Bool] = [:]
         return Set(list.compactMap { item in
             guard let owner = item[kCGWindowOwnerPID as String] as? Int else { return nil }
             let pid = pid_t(owner)
-            let isQianwen = owners[pid] ?? (NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == VoiceProviderRegistry.qianwenServiceBundleIdentifier)
-            owners[pid] = isQianwen
-            guard isQianwen else { return nil }
+            let matches = owners[pid] ?? (NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == bundleIdentifier)
+            owners[pid] = matches
+            guard matches else { return nil }
+            if let overlayLayer {
+                guard item[kCGWindowLayer as String] as? Int == overlayLayer,
+                      let bounds = item[kCGWindowBounds as String] as? NSDictionary,
+                      let rect = CGRect(dictionaryRepresentation: bounds), !rect.isEmpty,
+                      let alpha = item[kCGWindowAlpha as String] as? Double, alpha > 0 else { return nil }
+            }
             return item[kCGWindowNumber as String] as? Int
         })
     }

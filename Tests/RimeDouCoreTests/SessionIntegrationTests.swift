@@ -6,15 +6,23 @@ import XCTest
 private final class FakeInputSources: InputSourceControlling {
     var current = "im.rime.inputmethod.Squirrel.Hans"
     var sourceAvailable = true
+    var unavailableSources: Set<String> = []
     var restores = 0
+    var restoreTargets: [String] = []
+    var applySelections = false
     var selects: [String] = []
     var completion: ((InputSourceRestoreResult) -> Void)?
     func currentInputSourceIdentity() -> InputSourceIdentity? { sourceAvailable ? InputSourceIdentity(identifier: current, localizedName: current, bundleIdentifier: nil) : nil }
-    func hasInputSource(identifier: String) -> Bool { true }
-    @discardableResult func selectInputSource(identifier: String) -> Bool { selects.append(identifier); return true }
+    func hasInputSource(identifier: String) -> Bool { !unavailableSources.contains(identifier) }
+    @discardableResult func selectInputSource(identifier: String) -> Bool {
+        selects.append(identifier)
+        if applySelections { current = identifier }
+        return true
+    }
     func cancelPendingOperations() { completion = nil }
     func restoreInputSource(identifier: String, originalApp: NSRunningApplication?, originalWindow: AXUIElement?, config: RimeDouConfig, initialDelay: TimeInterval?, completion: @escaping (InputSourceRestoreResult) -> Void) {
         restores += 1
+        restoreTargets.append(identifier)
         self.completion = completion
     }
 }
@@ -34,6 +42,225 @@ private final class FakeWindowMonitor: ProviderWindowMonitoring {
 }
 
 final class SessionIntegrationTests: XCTestCase {
+    @MainActor func testDelayedQianwenSelectionWaitsForBindingAndUndoesUnobservedStart() async throws {
+        let inputs = FakeInputSources()
+        let original = inputs.current
+        let logger = RimeDouLogger(url: URL(fileURLWithPath: "/dev/null"))
+        let monitor = FakeWindowMonitor()
+        monitor.hasObservedVoiceWindow = false
+        var config = RimeDouConfig.default
+        config.qianwenVoiceHotkey = Hotkey(keys: [.rightOption])
+        config.tapDuration = 0.001
+        var count = 0
+        let engine = KeyboardEngine(config: config, logger: logger, postEvent: { _ in count += 1 })
+        let coordinator = VoiceSessionCoordinator(keyboard: engine, inputMethods: inputs, logger: logger, monitor: monitor,
+                                                  focusMatches: { _, _, _ in true })
+        defer { coordinator.shutdown() }
+        let provider = try XCTUnwrap(VoiceProviderRegistry.definition(for: .qianwen, config: config))
+        XCTAssertTrue(coordinator.requestStart(provider: provider, config: config))
+        XCTAssertFalse(coordinator.requestStart(provider: provider, config: config))
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(coordinator.isPreparing)
+        XCTAssertEqual(count, 0)
+        inputs.current = provider.inputSourceIdentifier
+        try await Task.sleep(for: .milliseconds(225))
+        XCTAssertEqual(count, 2)
+        monitor.onIssue?(.startNotObserved)
+        XCTAssertEqual(inputs.restoreTargets, [original])
+        inputs.current = original
+        inputs.completion?(.safe(original))
+        XCTAssertEqual(coordinator.state, .idle)
+        XCTAssertFalse(engine.isDeferringInput)
+        XCTAssertEqual(count, 2)
+    }
+
+    @MainActor func testQianwenPreparationCancelsWithoutStartingOrOverridingManualChoice() async throws {
+        for action in ["escape", "sleep", "manual", "window", "timeout"] {
+            let inputs = FakeInputSources()
+            let original = inputs.current
+            inputs.applySelections = action != "timeout"
+            let logger = RimeDouLogger(url: URL(fileURLWithPath: "/dev/null"))
+            let monitor = FakeWindowMonitor()
+            var config = RimeDouConfig.default
+            config.qianwenVoiceHotkey = Hotkey(keys: [.rightOption])
+            config.switchWaitTimeout = 0.15
+            let engine = KeyboardEngine(config: config, logger: logger, postEvent: { _ in XCTFail(action) })
+            let coordinator = VoiceSessionCoordinator(keyboard: engine, inputMethods: inputs, logger: logger, monitor: monitor)
+            defer { coordinator.shutdown() }
+            let provider = try XCTUnwrap(VoiceProviderRegistry.definition(for: .qianwen, config: config))
+            XCTAssertTrue(coordinator.requestStart(provider: provider, config: config))
+            switch action {
+            case "escape":
+                let escape = key(53, true)
+                XCTAssertTrue(engine.handleKeyboardEvent(escape, type: .keyDown) != nil)
+            case "sleep": coordinator.suspend(reason: "sleep")
+            case "manual": inputs.current = "com.apple.keylayout.ABC"
+            case "window": monitor.windows = [430]
+            default: break
+            }
+            try await Task.sleep(for: .milliseconds(230))
+            XCTAssertFalse(coordinator.isPreparing, action)
+            XCTAssertEqual(coordinator.state, .idle, action)
+            XCTAssertFalse(engine.isDeferringInput, action)
+            let expected = action == "manual" ? "com.apple.keylayout.ABC" : action == "window" ? provider.inputSourceIdentifier : original
+            XCTAssertEqual(inputs.current, expected, action)
+        }
+    }
+
+    @MainActor func testQianwenBindsBeforeToggleAndRestoresABCWithoutSquirrel() async throws {
+        let logger = RimeDouLogger(url: URL(fileURLWithPath: "/dev/null"))
+        let inputs = FakeInputSources()
+        let original = "com.apple.keylayout.ABC"
+        let legacy = VoiceProviderRegistry.qianwenLegacyInputSourceIdentifier
+        inputs.current = original
+        inputs.applySelections = true
+        inputs.unavailableSources = ["im.rime.inputmethod.Squirrel.Hans", VoiceProviderRegistry.qianwenInputSourceIdentifier,
+                                     VoiceProviderRegistry.doubaoInputSourceIdentifier, VoiceProviderRegistry.chatterflyInputSourceIdentifier]
+        var config = RimeDouConfig.default
+        config.tapDuration = 0.001
+        config.qianwenVoiceHotkey = Hotkey(keys: [.rightOption])
+        var posted: [String] = []
+        let engine = KeyboardEngine(config: config, logger: logger, postEvent: { _ in posted.append(inputs.current) })
+        let monitor = FakeWindowMonitor()
+        let coordinator = VoiceSessionCoordinator(keyboard: engine, inputMethods: inputs, logger: logger, monitor: monitor,
+                                                  focusMatches: { _, _, _ in true })
+        defer { coordinator.shutdown() }
+        let provider = try XCTUnwrap(VoiceProviderRegistry.definition(for: .qianwen, config: config))
+        XCTAssertTrue(coordinator.requestStart(provider: provider, config: config))
+        XCTAssertEqual(inputs.selects, [legacy])
+        XCTAssertTrue(posted.isEmpty)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(posted, [legacy, legacy])
+        coordinator.keyboardEngineDidDetectTriggerTap(engine)
+        try await Task.sleep(for: .milliseconds(25))
+        monitor.completion?()
+        XCTAssertEqual(inputs.restoreTargets, [original])
+        inputs.current = original
+        inputs.completion?(.safe(original))
+        XCTAssertEqual(coordinator.state, .idle)
+    }
+
+    @MainActor func testUnknownOrdinarySourceNeverAssumesSquirrel() throws {
+        let logger = RimeDouLogger(url: URL(fileURLWithPath: "/dev/null"))
+        let inputs = FakeInputSources()
+        inputs.current = VoiceProviderRegistry.qianwenInputSourceIdentifier
+        let engine = KeyboardEngine(config: .default, logger: logger, postEvent: { _ in XCTFail("unexpected toggle") })
+        let coordinator = VoiceSessionCoordinator(keyboard: engine, inputMethods: inputs, logger: logger, monitor: FakeWindowMonitor())
+        defer { coordinator.shutdown() }
+        var config = RimeDouConfig.default
+        config.qianwenVoiceHotkey = Hotkey(keys: [.rightOption])
+        let provider = try XCTUnwrap(VoiceProviderRegistry.definition(for: .qianwen, config: config))
+        XCTAssertFalse(coordinator.start(provider: provider, config: config))
+        XCTAssertTrue(coordinator.message?.contains("日常输入法") == true)
+        XCTAssertEqual(coordinator.state, .idle)
+    }
+
+    @MainActor func testChatterflyTogglesFromBothEntrancesAndWaitsForCompletion() async throws {
+        var config = try RimeDouConfig.load(from: Data(#"{"triggerHotkey2":"LeftShift+LeftOption+Z","chatterfly_VoiceHotkey":"LeftCommand+LeftOption+B"}"#.utf8))
+        config.tapDuration = 0.001
+        var posted: [CGEvent] = []
+        let logger = RimeDouLogger(url: URL(fileURLWithPath: "/dev/null"))
+        let engine = KeyboardEngine(config: config, logger: logger, postEvent: { posted.append($0) })
+        let inputs = FakeInputSources()
+        inputs.unavailableSources = [VoiceProviderRegistry.chatterflyInputSourceIdentifier]
+        let monitor = FakeWindowMonitor()
+        let coordinator = VoiceSessionCoordinator(keyboard: engine, inputMethods: inputs, logger: logger,
+                                                  chatterflyMonitor: monitor, focusMatches: { _, _, _ in true })
+        defer { coordinator.shutdown() }
+        let provider = try XCTUnwrap(VoiceProviderRegistry.definition(for: .chatterfly, config: config))
+        coordinator.onIdleTrigger = { XCTAssertTrue(coordinator.start(provider: provider, config: config)) }
+
+        clickSideButton(engine)
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(coordinator.sessionProvider, .chatterfly)
+        XCTAssertEqual(posted.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [55, 58, 11, 11, 58, 55])
+
+        for down in [true, false] {
+            let event = key(54, down)
+            event.flags = down ? .maskCommand : []
+            _ = engine.handleKeyboardEvent(event, type: .flagsChanged)
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(coordinator.state, .waitingForProviderCompletion)
+        XCTAssertEqual(posted.count, 12)
+        clickSideButton(engine)
+        XCTAssertEqual(posted.count, 12)
+        XCTAssertEqual(inputs.restores, 0)
+        XCTAssertTrue(engine.isDeferringInput)
+
+        monitor.completion?()
+        inputs.completion?(.safe(inputs.current))
+        XCTAssertEqual(coordinator.state, .idle)
+        XCTAssertFalse(engine.isDeferringInput)
+        XCTAssertTrue(inputs.selects.isEmpty)
+    }
+
+    @MainActor func testChatterflyEscapeAndUnobservedStartReleaseInputWithoutAnotherToggle() async throws {
+        var config = try RimeDouConfig.load(from: Data(#"{"chatterfly_VoiceHotkey":"LeftCommand+LeftOption+B"}"#.utf8))
+        config.tapDuration = 0.001
+        for opened in [true, false] {
+            var posted = 0
+            let logger = RimeDouLogger(url: URL(fileURLWithPath: "/dev/null"))
+            let engine = KeyboardEngine(config: config, logger: logger, postEvent: { _ in posted += 1 })
+            let inputs = FakeInputSources()
+            let monitor = FakeWindowMonitor()
+            monitor.hasObservedVoiceWindow = opened
+            let coordinator = VoiceSessionCoordinator(keyboard: engine, inputMethods: inputs, logger: logger,
+                                                      chatterflyMonitor: monitor)
+            defer { coordinator.shutdown() }
+            let provider = try XCTUnwrap(VoiceProviderRegistry.definition(for: .chatterfly, config: config))
+            XCTAssertTrue(coordinator.start(provider: provider, config: config))
+            try await Task.sleep(for: .milliseconds(25))
+            if opened {
+                let escapeDown = key(53, true)
+                let escapeUp = key(53, false)
+                XCTAssertTrue(engine.handleKeyboardEvent(escapeDown, type: .keyDown) != nil)
+                XCTAssertTrue(engine.handleKeyboardEvent(escapeUp, type: .keyUp) != nil)
+                XCTAssertEqual(coordinator.state, .waitingForProviderCompletion)
+                monitor.completion?()
+                inputs.completion?(.safe(inputs.current))
+            } else {
+                monitor.onIssue?(.startNotObserved)
+            }
+            XCTAssertEqual(coordinator.state, .idle)
+            XCTAssertFalse(engine.isDeferringInput)
+            XCTAssertEqual(posted, 6)
+        }
+    }
+
+    @MainActor func testChatterflyRecoveryRequiresItsOwnWindowState() async throws {
+        var config = try RimeDouConfig.load(from: Data(#"{"chatterfly_VoiceHotkey":"LeftCommand+LeftOption+B"}"#.utf8))
+        config.tapDuration = 0.001
+        let logger = RimeDouLogger(url: URL(fileURLWithPath: "/dev/null"))
+        var posted = 0
+        let engine = KeyboardEngine(config: config, logger: logger, postEvent: { _ in posted += 1 })
+        let chatterfly = FakeWindowMonitor()
+        let qianwen = FakeWindowMonitor()
+        let inputs = FakeInputSources()
+        let coordinator = VoiceSessionCoordinator(keyboard: engine, inputMethods: inputs, logger: logger,
+                                                  monitor: qianwen, chatterflyMonitor: chatterfly)
+        defer { coordinator.shutdown() }
+        let provider = try XCTUnwrap(VoiceProviderRegistry.definition(for: .chatterfly, config: config))
+        XCTAssertTrue(coordinator.start(provider: provider, config: config))
+        try await Task.sleep(for: .milliseconds(25))
+
+        chatterfly.windows = nil
+        chatterfly.onIssue?(.windowDisappearedBeforeStop)
+        XCTAssertEqual(coordinator.state, .blocked)
+        XCTAssertNil(engine.handleKeyboardEvent(key(0, true), type: .keyDown))
+        XCTAssertNil(engine.handleKeyboardEvent(key(0, false), type: .keyUp))
+        XCTAssertFalse(coordinator.recoverByDiscardingInput())
+        XCTAssertEqual(engine.deferredEventCount, 2)
+        XCTAssertFalse(coordinator.isRecoveringInput)
+
+        chatterfly.windows = []
+        qianwen.windows = [123]
+        XCTAssertTrue(coordinator.recoverByDiscardingInput())
+        XCTAssertEqual(coordinator.state, .idle)
+        XCTAssertEqual(engine.deferredEventCount, 0)
+        XCTAssertEqual(posted, 6)
+    }
+
     @MainActor func testMouseSideButtonKeepsQianwenStartStopAndCompletionGate() async throws {
         var config = try RimeDouConfig.load(from: Data(#"{"triggerHotkey2":"LeftShift+LeftOption+Z","qianwen_VoiceHotkey":"LeftShift+LeftControl"}"#.utf8))
         config.tapDuration = 0.001
@@ -424,7 +651,7 @@ final class SessionIntegrationTests: XCTestCase {
     }
 
     @MainActor func testDiscardAndRecoverAfterReplayTimeoutDoesNotRequireRestart() async throws {
-        for provider in VoiceProviderID.allCases {
+        for provider in [VoiceProviderID.doubao, .qianwen] {
             for scenario in ["missing-release", "changed-focus", "empty-after-discard", "before-timeout"] {
                 var time: TimeInterval = 10
                 var config = RimeDouConfig.default
@@ -473,7 +700,7 @@ final class SessionIntegrationTests: XCTestCase {
     }
 
     @MainActor func testDiscardRecoveryAfterEarlyWindowLossDoesNotNeedPriorRestore() async throws {
-        for provider in VoiceProviderID.allCases {
+        for provider in [VoiceProviderID.doubao, .qianwen] {
             var config = RimeDouConfig.default
             config.qianwenVoiceHotkey = Hotkey(keys: [.leftShift, .leftControl])
             config.tapDuration = 0.001
@@ -502,7 +729,7 @@ final class SessionIntegrationTests: XCTestCase {
     }
 
     @MainActor func testDiscardRecoveryRestoresProviderSourceAfterEarlyWindowLoss() async throws {
-        for provider in VoiceProviderID.allCases {
+        for provider in [VoiceProviderID.doubao, .qianwen] {
             var config = RimeDouConfig.default
             config.qianwenVoiceHotkey = Hotkey(keys: [.leftShift, .leftControl])
             config.tapDuration = 0.001
@@ -535,7 +762,7 @@ final class SessionIntegrationTests: XCTestCase {
     }
 
     @MainActor func testDiscardRecoveryFailuresRemainRetryableAndKeepBufferedInput() async throws {
-        for provider in VoiceProviderID.allCases {
+        for provider in [VoiceProviderID.doubao, .qianwen] {
             for scenario in ["restore-failed", "timeout", "window-reappeared", "unknown-windows", "unknown-source", "provider-source", "cancelled", "suspended", "shutdown"] {
                 var time: TimeInterval = 10
                 var windows: Set<Int>? = []
@@ -630,7 +857,7 @@ final class SessionIntegrationTests: XCTestCase {
     }
 
     @MainActor func testRecoveryRejectsUnsafeConditionsWithoutDiscardingInput() async throws {
-        for provider in VoiceProviderID.allCases {
+        for provider in [VoiceProviderID.doubao, .qianwen] {
             for issue in ["unknown-source", "empty-source", "visible-window", "unknown-windows", "hotkey-sending"] {
                 var time: TimeInterval = 10
                 var windows: Set<Int>? = []

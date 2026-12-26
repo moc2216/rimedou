@@ -124,6 +124,7 @@ public struct RimeDouConfig: Equatable, Sendable, Encodable {
     public var triggerHotkey2: Hotkey?
     public var voiceHotkey: Hotkey
     public var qianwenVoiceHotkey: Hotkey? = nil
+    public var chatterflyVoiceHotkey: Hotkey? = nil
     public var qianwenCompletionTimeout: TimeInterval = 60
     public var qianwenGoneStabilityDelay: TimeInterval = 0.15
 
@@ -139,6 +140,7 @@ public struct RimeDouConfig: Equatable, Sendable, Encodable {
         case triggerHotkey2
         case voiceHotkey = "doubao_VoiceHotkey"
         case qianwenVoiceHotkey = "qianwen_VoiceHotkey"
+        case chatterflyVoiceHotkey = "chatterfly_VoiceHotkey"
         case qianwenCompletionTimeout
         case qianwenGoneStabilityDelay
     }
@@ -155,7 +157,8 @@ public struct RimeDouConfig: Equatable, Sendable, Encodable {
         try container.encode(triggerHotkey.stringRepresentation, forKey: .triggerHotkey)
         try container.encodeIfPresent(triggerHotkey2?.stringRepresentation, forKey: .triggerHotkey2)
         try container.encode(voiceHotkey.stringRepresentation, forKey: .voiceHotkey)
-        try container.encodeIfPresent(qianwenVoiceHotkey?.stringRepresentation, forKey: .qianwenVoiceHotkey)
+        try container.encode(qianwenVoiceHotkey?.stringRepresentation, forKey: .qianwenVoiceHotkey)
+        try container.encode(chatterflyVoiceHotkey?.stringRepresentation, forKey: .chatterflyVoiceHotkey)
         try container.encode(qianwenCompletionTimeout, forKey: .qianwenCompletionTimeout)
         try container.encode(qianwenGoneStabilityDelay, forKey: .qianwenGoneStabilityDelay)
     }
@@ -209,9 +212,17 @@ public struct RimeDouConfig: Equatable, Sendable, Encodable {
                 onWarning?("unparseable triggerHotkey \"\(value)\"; keeping default \"\(RimeDouConfig.default.triggerHotkey.stringRepresentation)\"")
             }
         }
-        // Presence, rather than ??, makes an explicit new null override a legacy value.
-        let doubaoHotkey = object?[CodingKeys.voiceHotkey.rawValue] != nil ? partial.doubao_VoiceHotkey : partial.voiceHotkey
-        if let value = doubaoHotkey {
+        // Decode each vendor key independently. An explicit null overrides a legacy key.
+        func voiceKey(_ key: CodingKeys, legacy: String? = nil) -> String? {
+            let value = object?[key.rawValue] ?? legacy.flatMap { object?[$0] }
+            guard let value, !(value is NSNull) else { return nil }
+            guard let string = value as? String else {
+                onWarning?("invalid type for \(key.rawValue); ignoring this voice hotkey")
+                return nil
+            }
+            return string
+        }
+        if let value = voiceKey(.voiceHotkey, legacy: "voiceHotkey") {
             if let hotkey = Hotkey.parse(value) {
                 config.voiceHotkey = hotkey
             } else {
@@ -238,8 +249,7 @@ public struct RimeDouConfig: Equatable, Sendable, Encodable {
                     name: "qianwenCompletionTimeout", isValid: { (1...300).contains($0) }, onWarning: onWarning)
         applyTiming(&config.qianwenGoneStabilityDelay, partial.qianwenGoneStabilityDelay,
                     name: "qianwenGoneStabilityDelay", isValid: { (0.1...1).contains($0) }, onWarning: onWarning)
-        let qianwenHotkey = object?[CodingKeys.qianwenVoiceHotkey.rawValue] != nil ? partial.qianwen_VoiceHotkey : partial.qianwenVoiceHotkey
-        if let value = qianwenHotkey {
+        if let value = voiceKey(.qianwenVoiceHotkey, legacy: "qianwenVoiceHotkey") {
             let triggers = [config.triggerHotkey] + (config.triggerHotkey2.map { [$0] } ?? [])
             // A transport may share modifiers with a typing/mouse combination:
             // it cannot re-arm that trigger without synthesizing its normal key.
@@ -251,6 +261,20 @@ public struct RimeDouConfig: Equatable, Sendable, Encodable {
                 config.qianwenVoiceHotkey = hotkey
             } else {
                 onWarning?("invalid or conflicting qianwen_VoiceHotkey; Qianwen will stay disabled")
+            }
+        }
+        if let value = voiceKey(.chatterflyVoiceHotkey) {
+            let triggers = [config.triggerHotkey] + (config.triggerHotkey2.map { [$0] } ?? [])
+            let otherTransports = [doubaoInstalled ? config.voiceHotkey : nil,
+                                   installedProviders.contains(.qianwen) ? config.qianwenVoiceHotkey : nil].compactMap { $0 }
+            if let hotkey = Hotkey.parse(value), validTriggerHotkey(hotkey), hotkey.keys.count >= 2,
+               Set(hotkey.keys.flatMap(\.keyCodes)).count == hotkey.keys.flatMap(\.keyCodes).count,
+               (!installedProviders.contains(.chatterfly) ||
+                (!otherTransports.contains(where: { activationCollision(hotkey, $0) }) &&
+                 !triggers.contains(where: { selfTriggerWarning(for: $0, voice: hotkey) != nil }))) {
+                config.chatterflyVoiceHotkey = hotkey
+            } else {
+                onWarning?("invalid or conflicting chatterfly_VoiceHotkey; Chatterfly will stay disabled")
             }
         }
         return config
@@ -401,11 +425,6 @@ private struct PartialRimeDouConfig: Decodable {
     var tapDuration: TimeInterval?
     var triggerHotkey: String?
     var triggerHotkey2: String?
-    var doubao_VoiceHotkey: String?
-    var qianwen_VoiceHotkey: String?
-    // Older v2/v3 config files remain readable; encoding always uses provider names.
-    var voiceHotkey: String?
-    var qianwenVoiceHotkey: String?
     var qianwenCompletionTimeout: TimeInterval?
     var qianwenGoneStabilityDelay: TimeInterval?
 }

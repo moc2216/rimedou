@@ -3,6 +3,28 @@ import XCTest
 @testable import RimeDouCore
 
 final class KeyboardEngineTests: XCTestCase {
+    @MainActor func testChatterflyCommitPasteAvoidsDeferralOnlyForItsIntendedApp() throws {
+        let engine = KeyboardEngine(config: .default, logger: RimeDouLogger(url: URL(fileURLWithPath: "/dev/null")),
+                                    postEvent: { _ in }, isChatterflyProcess: { $0 == 4321 })
+        let config = try RimeDouConfig.load(from: Data(#"{"chatterfly_VoiceHotkey":"LeftCommand+LeftOption+B"}"#.utf8))
+        let provider = try XCTUnwrap(VoiceProviderRegistry.definition(for: .chatterfly, config: config))
+        engine.setVoiceProvider(provider)
+        engine.replayTargetPID = 1234
+        engine.beginInputDeferral()
+
+        for (source, target, passes) in [(4321, 1234, true), (4321, 9876, false), (0, 1234, false)] {
+            for down in [true, false] {
+                let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: down))
+                event.flags = .maskCommand
+                event.setIntegerValueField(.eventSourceUnixProcessID, value: Int64(source))
+                event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(target))
+                XCTAssertEqual(engine.handleKeyboardEvent(event, type: down ? .keyDown : .keyUp) != nil, passes)
+            }
+            XCTAssertEqual(engine.deferredEventCount, source == 0 ? 2 : 0)
+            if source != 0 { XCTAssertNil(engine.inputDeferralWaitReason) }
+        }
+    }
+
     @MainActor func testReplayRoutesToCapturedDestinationProcess() {
         var genericKeyCodes: [Int64] = []
         var pidTargetedKeyCodes: [Int64] = []

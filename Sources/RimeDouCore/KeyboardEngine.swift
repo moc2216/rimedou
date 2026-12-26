@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Foundation
 import IOKit.hidsystem
@@ -350,6 +351,7 @@ public final class KeyboardEngine {
     let syntheticEventMarker = Int64.random(in: 1...Int64.max)
     private let postEvent: (CGEvent) -> Void
     private let postEventToPID: ((CGEvent, pid_t) -> Void)?
+    private let isChatterflyProcess: (pid_t) -> Bool
     /// Destination for replayed input. Some machines run session-wide event filters
     /// (espanso, remappers) that swallow synthetic printable keyDowns posted at the
     /// HID tap, while physical keys and modifier flags still pass. Replay therefore
@@ -365,15 +367,20 @@ public final class KeyboardEngine {
     public var isSendingHotkey: Bool { hotkeySender.isSending }
     public var deferredEventCount: Int { deferredEvents.count }
     public var isDeferringInput: Bool { deferredEvents.isActive }
+    private(set) var inputGeneration: UInt = 0
     public var canReconfigure: Bool { !isSendingHotkey && !isDeferringInput && pressedKeys.isEmpty && liveModifiers.isEmpty }
     private var deferredEvents = DeferredEventBuffer<CGEvent>()
     public weak var delegate: KeyboardEngineDelegate?
 
     public init(config: RimeDouConfig, logger: RimeDouLogger,
                 postEvent: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) },
-                postEventToPID: ((CGEvent, pid_t) -> Void)? = nil) {
+                postEventToPID: ((CGEvent, pid_t) -> Void)? = nil,
+                isChatterflyProcess: @escaping (pid_t) -> Bool = {
+                    NSRunningApplication(processIdentifier: $0)?.bundleIdentifier == VoiceProviderRegistry.chatterflyBundleIdentifier
+                }) {
         self.postEvent = postEvent
         self.postEventToPID = postEventToPID
+        self.isChatterflyProcess = isChatterflyProcess
         self.config = config
         self.logger = logger
         var triggerHotkeys = [config.triggerHotkey]
@@ -533,6 +540,22 @@ public final class KeyboardEngine {
         if event.getIntegerValueField(.eventSourceUserData) == syntheticEventMarker {
             return Unmanaged.passUnretained(event)
         }
+        if voiceProvider?.id == .chatterfly, deferredEvents.isActive || deferAfterCurrentEvent,
+           type == .keyDown || type == .keyUp,
+           event.getIntegerValueField(.keyboardEventKeycode) == 9,
+           event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift]) == .maskCommand,
+           let source = pid_t(exactly: event.getIntegerValueField(.eventSourceUnixProcessID)),
+           source > 0, isChatterflyProcess(source) {
+            // Chatterfly briefly puts the result on the pasteboard and posts Cmd+V.
+            // Deliver its own paste in place, before the pasteboard changes again.
+            if let target = replayTargetPID,
+               event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(target) {
+                if type == .keyDown { logger.log("chatterfly commit paste delivered to original app") }
+                return Unmanaged.passUnretained(event)
+            }
+            if type == .keyDown { logger.log("chatterfly commit paste skipped: original app is not the destination") }
+            return nil
+        }
         isHandlingKeyboardEvent = true
         defer {
             isHandlingKeyboardEvent = false
@@ -545,6 +568,10 @@ public final class KeyboardEngine {
         let wasPressedBeforeEvent = pressedKeys.contains(code)
         let now = ProcessInfo.processInfo.systemUptime
         let keyboardEvent: KeyboardEvent
+        if type == .keyDown || (type == .flagsChanged &&
+            !event.flags.intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand]).subtracting(liveModifiers).isEmpty) {
+            inputGeneration &+= 1
+        }
         liveModifiers = event.flags.intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand])
         switch type {
         case .keyDown:
@@ -574,7 +601,7 @@ public final class KeyboardEngine {
             }
             passingEscapeGesture = false
         }
-        if providerAtEntry?.id == .qianwen, code == 53, !swallowTrigger,
+        if providerAtEntry?.restorePolicy == .waitForProviderWindow, code == 53, !swallowTrigger,
            liveModifiers.isEmpty,
            type == .keyDown || (type == .keyUp && !wasPressedBeforeEvent),
            delegate?.keyboardEngineDidDetectVoiceCancel(self) == true {
