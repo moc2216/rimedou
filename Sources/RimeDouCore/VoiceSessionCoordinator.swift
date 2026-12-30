@@ -10,7 +10,6 @@ public final class VoiceSessionCoordinator: KeyboardEngineDelegate {
         let app: NSRunningApplication?
         let window: AXUIElement?
         let element: AXUIElement?
-        let preselected: Bool
         var stopSent = false
         var cancelRequested = false
     }
@@ -36,8 +35,6 @@ public final class VoiceSessionCoordinator: KeyboardEngineDelegate {
     private var replayWaitReason: String?
     private var idleTriggerPending = false
     private var lastOrdinarySource: String?
-    private var qianwenPreparation: Task<Void, Never>?
-    public var isPreparing: Bool { qianwenPreparation != nil }
     private var restoreStartedAt: TimeInterval?
     private var restoreAttempt: UUID?
     private var discardRecoveryCompletion: ((Bool) -> Void)?
@@ -66,7 +63,7 @@ public final class VoiceSessionCoordinator: KeyboardEngineDelegate {
     // Selecting a provider changes the next session, not the live keyboard engine.
     // Unrelated held-key bookkeeping must not disable a mouse-driven menu choice.
     public var canSelectProvider: Bool {
-        state == .idle && !isPreparing && !keyboard.isSendingHotkey && !keyboard.isDeferringInput
+        state == .idle && !keyboard.isSendingHotkey && !keyboard.isDeferringInput
     }
 
     public init(keyboard: KeyboardEngine, inputMethods: any InputSourceControlling, logger: RimeDouLogger,
@@ -107,100 +104,20 @@ public final class VoiceSessionCoordinator: KeyboardEngineDelegate {
            !VoiceProviderRegistry.isVoiceInputSourceIdentifier(current) { lastOrdinarySource = current }
     }
 
-    /// Give macOS a chance to attach Qianwen to the original text client before
-    /// its global shortcut starts recognition. TIS alone cannot prove IMK delivery.
+    /// Start with the provider's native shortcut from the current input source.
+    /// The provider owns its text-client binding; RimeDou tracks completion and restores the saved source.
     @discardableResult
     public func requestStart(provider: VoiceProviderDefinition, config: RimeDouConfig) -> Bool {
         guard canSelectProvider, !suspended else { return false }
-        guard provider.id == .qianwen else { return start(provider: provider, config: config) }
-        guard let original = inputMethods.currentInputSourceIdentity()?.identifier,
-              !original.isEmpty, !VoiceProviderRegistry.isVoiceInputSourceIdentifier(original),
-              inputMethods.hasInputSource(identifier: original) else {
-            message = "请先切到 ABC 或其他日常输入法，再开始语音"
-            onChange?()
-            return false
-        }
-        guard qianwenMonitor.currentWindows()?.isEmpty == true else {
-            message = "请先确认千问语音已结束并关闭结果窗口"
-            onChange?()
-            return false
-        }
-        let app = NSWorkspace.shared.frontmostApplication
-        let window = InputMethodController.focusedWindow(for: app)
-        let field = InputMethodController.focusedElement(for: app)
-        let generation = keyboard.inputGeneration
-        stopDriftWatch()
-        guard let source = VoiceProviderRegistry.inputSourceIdentifiers(for: .qianwen)
-            .first(where: { inputMethods.hasInputSource(identifier: $0) }),
-              inputMethods.selectInputSource(identifier: source) else {
-            message = "无法切到千问，请检查系统输入法列表"
-            onChange?()
-            return false
-        }
-        lastOrdinarySource = original
-        message = "正在连接千问输入法…"
-        qianwenPreparation = Task { [weak self] in
-            guard let self else { return }
-            let deadline = ProcessInfo.processInfo.systemUptime + config.switchWaitTimeout
-            while self.inputMethods.currentInputSourceIdentity()?.identifier == original {
-                let remaining = deadline - ProcessInfo.processInfo.systemUptime
-                guard remaining > 0 else { break }
-                do { try await Task.sleep(for: .seconds(min(config.switchPollInterval, remaining))) } catch { return }
-            }
-            guard !Task.isCancelled else { return }
-            guard self.inputMethods.currentInputSourceIdentity()?.identifier == source else {
-                self.cancelPreparation()
-                self.onChange?()
-                return
-            }
-            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-            guard !Task.isCancelled else { return }
-            let sameDestination = NSWorkspace.shared.frontmostApplication?.processIdentifier == app?.processIdentifier &&
-                (window == nil || self.focusMatches(app, window, field)) &&
-                InputMethodController.elementIdentityMatches(field) { InputMethodController.focusedElement(for: app) }
-            guard sameDestination, self.keyboard.inputGeneration == generation,
-                  self.inputMethods.currentInputSourceIdentity()?.identifier == source else {
-                self.cancelPreparation()
-                self.onChange?()
-                return
-            }
-            self.qianwenPreparation = nil
-            self.message = nil
-            self.logger.log("qianwen source selected before voice toggle; checked window=\(window != nil) field=\(field != nil)")
-            if !self.start(provider: provider, config: config, preselected: true) {
-                if self.message == nil { self.message = "未能启动千问，请检查输入法状态后重试" }
-                self.undoQianwenSelection()
-                self.onChange?()
-            }
-        }
-        onChange?()
-        return true
-    }
-
-    private func cancelPreparation() {
-        guard let preparation = qianwenPreparation else { return }
-        preparation.cancel()
-        qianwenPreparation = nil
-        message = "千问启动已取消，请在原输入框重试"
-        undoQianwenSelection()
-    }
-
-    private func undoQianwenSelection() {
-        guard let original = lastOrdinarySource,
-              let current = inputMethods.currentInputSourceIdentity()?.identifier,
-              VoiceProviderRegistry.provider(forInputSourceIdentifier: current) == .qianwen,
-              qianwenMonitor.currentWindows()?.isEmpty == true else { return }
-        if !inputMethods.selectInputSource(identifier: original) {
-            message = "请手动切回日常输入法后重试"
-        }
+        return start(provider: provider, config: config)
     }
 
     @discardableResult
-    func start(provider: VoiceProviderDefinition, config: RimeDouConfig, preselected: Bool = false) -> Bool {
+    func start(provider: VoiceProviderDefinition, config: RimeDouConfig) -> Bool {
         guard state == .idle, !keyboard.isSendingHotkey,
               provider.id == .chatterfly || VoiceProviderRegistry.inputSourceIdentifiers(for: provider.id)
                 .contains(where: { inputMethods.hasInputSource(identifier: $0) }) else { return false }
-        if !preselected { rememberOrdinarySource() }
+        rememberOrdinarySource()
         guard let target = lastOrdinarySource, !target.isEmpty, inputMethods.hasInputSource(identifier: target) else {
             message = "请先切到 ABC 或其他日常输入法，再开始语音"
             onChange?()
@@ -244,7 +161,7 @@ public final class VoiceSessionCoordinator: KeyboardEngineDelegate {
         let field = InputMethodController.focusedElementCapture(for: app)
         session = Session(snapshot: snapshot, app: app,
                           window: InputMethodController.focusedWindow(for: app),
-                          element: field.element, preselected: preselected)
+                          element: field.element)
         keyboard.replayTargetPID = app?.processIdentifier
         logger.log("voice destination captured: app=\(app != nil) window=\(session?.window != nil) field=\(field.element != nil) fieldError=\(field.axError.map { String($0.rawValue) } ?? "none")")
         commitConfirmed = false
@@ -266,7 +183,6 @@ public final class VoiceSessionCoordinator: KeyboardEngineDelegate {
     }
 
     public func keyboardEngineDidDetectTriggerTap(_ engine: KeyboardEngine) {
-        guard !isPreparing else { return }
         if state == .idle {
             guard !idleTriggerPending else { return }
             idleTriggerPending = true
@@ -512,16 +428,6 @@ public final class VoiceSessionCoordinator: KeyboardEngineDelegate {
             commitConfirmed = true
             _ = machine.handle(.externalVoiceEnd)
             logger.log("\(provider.rawValue) cancel confirmed with closed windows; restoring ordinary source")
-            restore()
-            return
-        }
-        if issue == .startNotObserved, current.preselected, state == .voiceActive,
-           !current.stopSent, !keyboard.isSendingHotkey, !keyboard.isDeferringInput,
-           keyboard.deferredEventCount == 0, monitor.currentWindows()?.isEmpty == true,
-           let source = inputMethods.currentInputSourceIdentity()?.identifier,
-           VoiceProviderRegistry.provider(forInputSourceIdentifier: source) == .qianwen {
-            logger.log("qianwen start not observed; undoing preselection without a second toggle")
-            _ = machine.handle(.externalVoiceEnd)
             restore()
             return
         }
@@ -823,7 +729,6 @@ public final class VoiceSessionCoordinator: KeyboardEngineDelegate {
     }
 
     public func suspend(reason: String) {
-        cancelPreparation()
         suspended = true
         if state != .idle { block(reason) }
         inputMethods.cancelPendingOperations()
@@ -840,7 +745,6 @@ public final class VoiceSessionCoordinator: KeyboardEngineDelegate {
     }
 
     public func shutdown() {
-        cancelPreparation()
         suspended = true
         discardRecoveryCompletion = nil
         restoreAttempt = nil

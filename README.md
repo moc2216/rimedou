@@ -2,17 +2,17 @@
 
 macOS 菜单栏工具。用右 Command 或鼠标侧键调用豆包、千问或 Chatterfly，语音结束后继续用原输入法打字。**只需一种语音工具，鼠须管可选**。日常输入法可以是系统 ABC、系统拼音或鼠须管等。
 
-当前源码版本为 **v3.1.0（327）**，支持 Chatterfly 语音来源。预编译应用面向 Apple Silicon（arm64）。版本变化见[更新记录](CHANGELOG.md)。
+当前源码版本为 **v3.1.1（328）**，支持 Chatterfly 语音来源。预编译应用面向 Apple Silicon（arm64）。版本变化见[更新记录](CHANGELOG.md)。
 
 ## 安装与启用
 
-GitHub 最新公开安装包为 [v3.1.0（327）](https://github.com/moc2216/rimedou/releases/tag/v3.1.0)，支持豆包、千问和 Chatterfly。
+GitHub 最新公开安装包为 [v3.1.1（328）](https://github.com/moc2216/rimedou/releases/tag/v3.1.1)，支持豆包、千问和 Chatterfly。
 
 1. 使用 macOS 15 或更新版本，安装所需语音来源。豆包和千问需在系统输入法列表启用。Chatterfly 使用它自身的全局语音功能。
 2. 将 `rimedou.app` 放入“应用程序”并打开。首次使用按权限窗口提示授予“辅助功能”和“输入监控”权限。
 3. 在语音输入法自身设置中启用全局语音快捷键。千问需启用短按唤起。Chatterfly 需设为点按开始、再次点按结束。
 4. 从 RimeDou 菜单打开配置，填写与输入法自身一致的语音键，保存并点击“重新加载配置”。
-5. 切到日常输入法，在 RimeDou 菜单选择语音来源，再点按右 Command 开始语音。千问会先短暂切换输入法，等语音窗口出现再说话。
+5. 切到日常输入法，在 RimeDou 菜单选择语音来源，再点按右 Command 开始语音。千问从当前输入法直接接收其原生语音快捷键，完成后 RimeDou 再恢复调用前的输入法。
 
 未检测到语音来源、所选来源不可用或尚未配置时，RimeDou 不占用语音快捷键。若卸载了已选来源，请从菜单手动改选。RimeDou 不会把语音自动转交给另一家。
 

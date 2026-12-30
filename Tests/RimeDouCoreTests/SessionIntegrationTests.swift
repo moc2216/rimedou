@@ -42,78 +42,11 @@ private final class FakeWindowMonitor: ProviderWindowMonitoring {
 }
 
 final class SessionIntegrationTests: XCTestCase {
-    @MainActor func testDelayedQianwenSelectionWaitsForBindingAndUndoesUnobservedStart() async throws {
-        let inputs = FakeInputSources()
-        let original = inputs.current
-        let logger = RimeDouLogger(url: URL(fileURLWithPath: "/dev/null"))
-        let monitor = FakeWindowMonitor()
-        monitor.hasObservedVoiceWindow = false
-        var config = RimeDouConfig.default
-        config.qianwenVoiceHotkey = Hotkey(keys: [.rightOption])
-        config.tapDuration = 0.001
-        var count = 0
-        let engine = KeyboardEngine(config: config, logger: logger, postEvent: { _ in count += 1 })
-        let coordinator = VoiceSessionCoordinator(keyboard: engine, inputMethods: inputs, logger: logger, monitor: monitor,
-                                                  focusMatches: { _, _, _ in true })
-        defer { coordinator.shutdown() }
-        let provider = try XCTUnwrap(VoiceProviderRegistry.definition(for: .qianwen, config: config))
-        XCTAssertTrue(coordinator.requestStart(provider: provider, config: config))
-        XCTAssertFalse(coordinator.requestStart(provider: provider, config: config))
-        try await Task.sleep(for: .milliseconds(150))
-        XCTAssertTrue(coordinator.isPreparing)
-        XCTAssertEqual(count, 0)
-        inputs.current = provider.inputSourceIdentifier
-        try await Task.sleep(for: .milliseconds(225))
-        XCTAssertEqual(count, 2)
-        monitor.onIssue?(.startNotObserved)
-        XCTAssertEqual(inputs.restoreTargets, [original])
-        inputs.current = original
-        inputs.completion?(.safe(original))
-        XCTAssertEqual(coordinator.state, .idle)
-        XCTAssertFalse(engine.isDeferringInput)
-        XCTAssertEqual(count, 2)
-    }
-
-    @MainActor func testQianwenPreparationCancelsWithoutStartingOrOverridingManualChoice() async throws {
-        for action in ["escape", "sleep", "manual", "window", "timeout"] {
-            let inputs = FakeInputSources()
-            let original = inputs.current
-            inputs.applySelections = action != "timeout"
-            let logger = RimeDouLogger(url: URL(fileURLWithPath: "/dev/null"))
-            let monitor = FakeWindowMonitor()
-            var config = RimeDouConfig.default
-            config.qianwenVoiceHotkey = Hotkey(keys: [.rightOption])
-            config.switchWaitTimeout = 0.15
-            let engine = KeyboardEngine(config: config, logger: logger, postEvent: { _ in XCTFail(action) })
-            let coordinator = VoiceSessionCoordinator(keyboard: engine, inputMethods: inputs, logger: logger, monitor: monitor)
-            defer { coordinator.shutdown() }
-            let provider = try XCTUnwrap(VoiceProviderRegistry.definition(for: .qianwen, config: config))
-            XCTAssertTrue(coordinator.requestStart(provider: provider, config: config))
-            switch action {
-            case "escape":
-                let escape = key(53, true)
-                XCTAssertTrue(engine.handleKeyboardEvent(escape, type: .keyDown) != nil)
-            case "sleep": coordinator.suspend(reason: "sleep")
-            case "manual": inputs.current = "com.apple.keylayout.ABC"
-            case "window": monitor.windows = [430]
-            default: break
-            }
-            try await Task.sleep(for: .milliseconds(230))
-            XCTAssertFalse(coordinator.isPreparing, action)
-            XCTAssertEqual(coordinator.state, .idle, action)
-            XCTAssertFalse(engine.isDeferringInput, action)
-            let expected = action == "manual" ? "com.apple.keylayout.ABC" : action == "window" ? provider.inputSourceIdentifier : original
-            XCTAssertEqual(inputs.current, expected, action)
-        }
-    }
-
-    @MainActor func testQianwenBindsBeforeToggleAndRestoresABCWithoutSquirrel() async throws {
+    @MainActor func testQianwenStartsFromCurrentSourceAndRestoresABCWithoutSquirrel() async throws {
         let logger = RimeDouLogger(url: URL(fileURLWithPath: "/dev/null"))
         let inputs = FakeInputSources()
         let original = "com.apple.keylayout.ABC"
-        let legacy = VoiceProviderRegistry.qianwenLegacyInputSourceIdentifier
         inputs.current = original
-        inputs.applySelections = true
         inputs.unavailableSources = ["im.rime.inputmethod.Squirrel.Hans", VoiceProviderRegistry.qianwenInputSourceIdentifier,
                                      VoiceProviderRegistry.doubaoInputSourceIdentifier, VoiceProviderRegistry.chatterflyInputSourceIdentifier]
         var config = RimeDouConfig.default
@@ -127,10 +60,12 @@ final class SessionIntegrationTests: XCTestCase {
         defer { coordinator.shutdown() }
         let provider = try XCTUnwrap(VoiceProviderRegistry.definition(for: .qianwen, config: config))
         XCTAssertTrue(coordinator.requestStart(provider: provider, config: config))
-        XCTAssertEqual(inputs.selects, [legacy])
-        XCTAssertTrue(posted.isEmpty)
+        XCTAssertTrue(inputs.selects.isEmpty, "RimeDou should leave the ordinary source active for Qianwen to bind itself")
+        XCTAssertTrue(posted.allSatisfy { $0 == original })
         try await Task.sleep(for: .milliseconds(200))
-        XCTAssertEqual(posted, [legacy, legacy])
+        XCTAssertEqual(posted, [original, original])
+        XCTAssertEqual(inputs.current, original)
+        inputs.current = provider.inputSourceIdentifier // Qianwen may select itself while running.
         coordinator.keyboardEngineDidDetectTriggerTap(engine)
         try await Task.sleep(for: .milliseconds(25))
         monitor.completion?()
@@ -1266,6 +1201,8 @@ final class SessionIntegrationTests: XCTestCase {
         inputs.current = VoiceProviderRegistry.qianwenInputSourceIdentifier
         monitor.onIssue?(.startNotObserved)
         XCTAssertEqual(coordinator.state, .blocked)
+        XCTAssertTrue(inputs.restoreTargets.isEmpty, "unknown Qianwen state must remain protected")
+        XCTAssertEqual(posted, 2, "an unobserved start must not receive a second voice toggle")
     }
 
     @MainActor func testRestoreFailureRetainsBufferAndBlocksNewSession() async throws {
